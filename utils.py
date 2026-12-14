@@ -1,9 +1,11 @@
 import asyncio
 import json
+import math
 import os
 import re
+import struct
 import subprocess
-from datetime import datetime, timezone
+import wave
 from pathlib import Path
 
 import edge_tts
@@ -14,9 +16,9 @@ from google.genai import types
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-USER_AGENT = "DisasterVaultBot/1.0 (https://github.com/suatozkanuzun; educational-engineering)"
+USER_AGENT = "BrokenBlueprintBot/1.0 (https://github.com/suatozkanuzun; educational-engineering)"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
@@ -62,6 +64,33 @@ def generate_script_json(prompt: str) -> dict:
         ),
     )
     return json.loads(response.text)
+
+
+def fetch_broll_video(query: str, out_mp4: Path, is_shorts: bool) -> Path | None:
+    api_key = os.environ.get("PIXABAY_API_KEY", "").strip()
+    if not api_key or not query:
+        return None
+    try:
+        r = requests.get(
+            "https://pixabay.com/api/videos/",
+            headers={"User-Agent": USER_AGENT},
+            params={"key": api_key, "q": query, "safesearch": "true", "per_page": 5},
+            timeout=15,
+        )
+        if r.status_code != 200:
+            return None
+        for hit in r.json().get("hits", []):
+            vids = hit.get("videos", {})
+            for tier in ("large", "medium", "small"):
+                url = vids.get(tier, {}).get("url")
+                if url:
+                    dl = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=30)
+                    if dl.status_code == 200 and len(dl.content) > 50000:
+                        out_mp4.write_bytes(dl.content)
+                        return out_mp4
+    except Exception:
+        return None
+    return None
 
 
 def fetch_licensed_images(wiki_title: str, out_dir: Path, count: int, target_size: tuple[int, int]) -> tuple[list[Path], list[str]]:
@@ -158,8 +187,7 @@ async def _tts_async(text: str, out_mp3: Path) -> None:
     raise last_err
 
 
-def synthesize_scene_audio(text: str, out_mp3: Path) -> float:
-    asyncio.run(_tts_async(text, out_mp3))
+def get_media_duration(media_path: Path) -> float:
     probe = subprocess.run(
         [
             "ffprobe",
@@ -169,7 +197,7 @@ def synthesize_scene_audio(text: str, out_mp3: Path) -> float:
             "format=duration",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
-            str(out_mp3),
+            str(media_path),
         ],
         capture_output=True,
         text=True,
@@ -178,54 +206,150 @@ def synthesize_scene_audio(text: str, out_mp3: Path) -> float:
     return float(probe.stdout.strip())
 
 
-def build_scene_clip(image_path: Path, audio_path: Path, duration: float, size: tuple[int, int], out_mp4: Path) -> None:
+def synthesize_scene_audio(text: str, out_mp3: Path) -> float:
+    asyncio.run(_tts_async(text, out_mp3))
+    return get_media_duration(out_mp3)
+
+
+def generate_documentary_bgm(duration_sec: float, out_wav: Path) -> None:
+    sr = 22050
+    total_samples = int((duration_sec + 1.0) * sr)
+    chords = [
+        (73.42, 146.83, 220.00, 261.63),
+        (58.27, 116.54, 174.61, 233.08),
+        (49.00, 98.00, 146.83, 196.00),
+        (55.00, 110.00, 164.81, 220.00),
+    ]
+    chord_len = 8.0
+
+    raw_wav = out_wav.with_suffix(".raw.wav")
+    with wave.open(str(raw_wav), "w") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+
+        buf = bytearray()
+        for n in range(total_samples):
+            t = n / sr
+            c_idx = int(t // chord_len) % len(chords)
+            freqs = chords[c_idx]
+            pulse = 0.65 + 0.35 * math.sin(2.0 * math.pi * (65.0 / 60.0) * t)
+            val = (
+                0.45 * math.sin(2.0 * math.pi * freqs[0] * t)
+                + 0.25 * math.sin(2.0 * math.pi * freqs[1] * t)
+                + 0.18 * math.sin(2.0 * math.pi * freqs[2] * t) * pulse
+                + 0.12 * math.sin(2.0 * math.pi * freqs[3] * t)
+            )
+            env = 1.0
+            if t < 1.5:
+                env = t / 1.5
+            elif t > duration_sec - 1.5:
+                env = max(0.0, (duration_sec - t) / 1.5)
+            sample = max(-32767, min(32767, int(val * env * 12000)))
+            buf.extend(struct.pack("<h", sample))
+        wf.writeframes(bytes(buf))
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", str(raw_wav),
+            "-af", "lowpass=f=380,aecho=0.8:0.88:60:0.35,aresample=44100",
+            "-ac", "2", str(out_wav),
+        ],
+        check=True,
+    )
+    raw_wav.unlink(missing_ok=True)
+
+
+def create_lower_third_overlay(badge_text: str, size: tuple[int, int], out_png: Path, is_shorts: bool) -> None:
+    w, h = size
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    label = (badge_text or "ENGINEERING ANALYSIS").strip().upper()[:42]
+    font_size = 34 if is_shorts else 28
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", font_size)
+    except Exception:
+        font = ImageFont.load_default()
+
+    bbox = draw.textbbox((0, 0), label, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+    pad_x, pad_y = 24, 14
+    x0 = 54 if not is_shorts else (w - (tw + pad_x * 2)) // 2
+    y0 = h - 170 if not is_shorts else 160
+    x1 = x0 + tw + pad_x * 2
+    y1 = y0 + th + pad_y * 2
+
+    draw.rounded_rectangle([x0, y0, x1, y1], radius=8, fill=(10, 22, 40, 215), outline=(0, 200, 255, 240), width=3)
+    draw.rectangle([x0, y0 + 6, x0 + 8, y1 - 6], fill=(255, 165, 30, 255))
+    draw.text((x0 + pad_x + 4, y0 + pad_y - 2), label, font=font, fill=(255, 255, 255, 255))
+    overlay.save(out_png, "PNG")
+
+
+def build_scene_clip(
+    visual_path: Path,
+    audio_path: Path,
+    overlay_png: Path,
+    duration: float,
+    size: tuple[int, int],
+    scene_idx: int,
+    out_mp4: Path,
+    is_video_broll: bool = False,
+) -> None:
     w, h = size
     fps = 30
     frames = max(1, int(round(duration * fps)))
-    vf = (
-        f"scale={w*2}:{h*2},"
-        f"zoompan=z='min(zoom+0.0006,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-        f"d={frames}:s={w}x{h}:fps={fps},format=yuv420p"
-    )
+
+    if is_video_broll:
+        filter_complex = (
+            f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps},vignette=PI/4,format=rgba[bg];"
+            f"[2:v]format=rgba[ov];"
+            f"[bg][ov]overlay=0:0:enable='between(t,0.2,3.8)',format=yuv420p[v]"
+        )
+        inputs = ["-stream_loop", "-1", "-i", str(visual_path), "-i", str(audio_path), "-loop", "1", "-i", str(overlay_png)]
+    else:
+        motion_mode = scene_idx % 4
+        if motion_mode == 0:
+            zp = f"zoompan=z='min(zoom+0.0007,1.14)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps={fps}"
+        elif motion_mode == 1:
+            zp = f"zoompan=z='if(lte(zoom,1.0),1.14,max(1.001,zoom-0.0007))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps={fps}"
+        elif motion_mode == 2:
+            zp = f"zoompan=z='1.12':x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps={fps}"
+        else:
+            zp = f"zoompan=z='1.12':x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps={fps}"
+
+        filter_complex = (
+            f"[0:v]scale={w*2}:{h*2},{zp},vignette=PI/4,format=rgba[bg];"
+            f"[2:v]format=rgba[ov];"
+            f"[bg][ov]overlay=0:0:enable='between(t,0.2,3.8)',format=yuv420p[v]"
+        )
+        inputs = ["-loop", "1", "-i", str(visual_path), "-i", str(audio_path), "-loop", "1", "-i", str(overlay_png)]
+
     subprocess.run(
         [
-            "ffmpeg",
-            "-y",
-            "-loop",
-            "1",
-            "-i",
-            str(image_path),
-            "-i",
-            str(audio_path),
-            "-vf",
-            vf,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "medium",
-            "-crf",
-            "20",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-t",
-            f"{duration:.3f}",
+            "ffmpeg", "-y",
+            *inputs,
+            "-filter_complex", filter_complex,
+            "-map", "[v]", "-map", "1:a",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+            "-c:a", "aac", "-b:a", "192k",
+            "-t", f"{duration:.3f}",
             str(out_mp4),
         ],
         check=True,
     )
 
 
-def _format_srt_time(seconds: float) -> str:
-    ms = int(round(seconds * 1000))
-    hrs, ms = divmod(ms, 3600000)
-    mins, ms = divmod(ms, 60000)
-    secs, ms = divmod(ms, 1000)
-    return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
+def _format_ass_time(seconds: float) -> str:
+    hrs = int(seconds // 3600)
+    mins = int((seconds % 3600) // 60)
+    secs = int(seconds % 60)
+    cs = int((seconds - int(seconds)) * 100)
+    return f"{hrs}:{mins:02d}:{secs:02d}.{cs:02d}"
 
 
-def concat_and_burn_subtitles(scene_clips: list[Path], work_dir: Path, out_mp4: Path, is_shorts: bool) -> None:
+def concat_mix_and_subtitle(scene_clips: list[Path], work_dir: Path, out_mp4: Path, is_shorts: bool) -> None:
     concat_txt = work_dir / "concat.txt"
     concat_txt.write_text("\n".join(f"file '{p.resolve()}'" for p in scene_clips), encoding="utf-8")
 
@@ -235,42 +359,75 @@ def concat_and_burn_subtitles(scene_clips: list[Path], work_dir: Path, out_mp4: 
         check=True,
     )
 
-    audio_wav = work_dir / "full_audio.wav"
+    total_dur = get_media_duration(merged_mp4)
+    bgm_wav = work_dir / "bgm.wav"
+    generate_documentary_bgm(total_dur, bgm_wav)
+
+    audio_wav = work_dir / "full_voice.wav"
     subprocess.run(
         ["ffmpeg", "-y", "-i", str(merged_mp4), "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", str(audio_wav)],
         check=True,
     )
 
     model = whisper.load_model("base.en")
-    result = model.transcribe(str(audio_wav), word_timestamps=False)
+    result = model.transcribe(str(audio_wav), word_timestamps=True)
 
-    srt_path = work_dir / "captions.srt"
-    lines = []
-    for idx, seg in enumerate(result.get("segments", []), start=1):
-        lines.append(f"{idx}\n{_format_srt_time(seg['start'])} --> {_format_srt_time(seg['end'])}\n{seg['text'].strip()}\n")
-    srt_path.write_text("\n".join(lines), encoding="utf-8")
+    play_w, play_h = (1080, 1920) if is_shorts else (1920, 1080)
+    font_size = 76 if is_shorts else 52
+    margin_v = 320 if is_shorts else 65
+    ass_path = work_dir / "captions.ass"
 
-    font_size = 18 if is_shorts else 14
-    margin_v = 75 if is_shorts else 30
-    style = f"FontName=DejaVu Sans,FontSize={font_size},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV={margin_v}"
-    sub_filter = f"subtitles='{srt_path.as_posix()}':force_style='{style}'"
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {play_w}
+PlayResY: {play_h}
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,DejaVu Sans,{font_size},&H00FFFFFF,&H0000D4FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,4,2,2,60,60,{margin_v},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    lines = [header]
+    for seg in result.get("segments", []):
+        words = seg.get("words", [])
+        if is_shorts and words:
+            chunk = []
+            for w in words:
+                chunk.append(w)
+                if len(chunk) == 3:
+                    st = _format_ass_time(chunk[0]["start"])
+                    en = _format_ass_time(chunk[-1]["end"])
+                    txt = " ".join(x["word"].strip() for x in chunk).upper()
+                    lines.append(f"Dialogue: 0,{st},{en},Default,,0,0,0,,{txt}\n")
+                    chunk = []
+            if chunk:
+                st = _format_ass_time(chunk[0]["start"])
+                en = _format_ass_time(chunk[-1]["end"])
+                txt = " ".join(x["word"].strip() for x in chunk).upper()
+                lines.append(f"Dialogue: 0,{st},{en},Default,,0,0,0,,{txt}\n")
+        else:
+            st = _format_ass_time(seg["start"])
+            en = _format_ass_time(seg["end"])
+            txt = seg["text"].strip().replace("\n", " ")
+            if txt:
+                lines.append(f"Dialogue: 0,{st},{en},Default,,0,0,0,,{txt}\n")
+
+    ass_path.write_text("".join(lines), encoding="utf-8")
 
     subprocess.run(
         [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(merged_mp4),
-            "-vf",
-            sub_filter,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "medium",
-            "-crf",
-            "20",
-            "-c:a",
-            "copy",
+            "ffmpeg", "-y",
+            "-i", str(merged_mp4),
+            "-i", str(bgm_wav),
+            "-filter_complex",
+            f"[0:v]ass='{ass_path.as_posix()}'[v];"
+            f"[1:a]volume=0.14[bgm];"
+            f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[a]",
+            "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+            "-c:a", "aac", "-b:a", "192k",
             str(out_mp4),
         ],
         check=True,
