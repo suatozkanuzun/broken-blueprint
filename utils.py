@@ -8,15 +8,9 @@ import subprocess
 import wave
 from pathlib import Path
 
-import edge_tts
-import requests
-import whisper
-from google import genai
-from google.genai import types
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
-from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 USER_AGENT = "BrokenBlueprintBot/1.0 (https://github.com/suatozkanuzun; educational-engineering)"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -50,6 +44,9 @@ def mark_topic_used(topic_id: int, state_path: str = "used_topics.json", mode: s
 
 
 def generate_script_json(prompt: str) -> dict:
+    from google import genai
+    from google.genai import types
+
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise ValueError("GEMINI_API_KEY environment variable is missing.")
@@ -67,6 +64,8 @@ def generate_script_json(prompt: str) -> dict:
 
 
 def fetch_broll_video(query: str, out_mp4: Path, is_shorts: bool) -> Path | None:
+    import requests
+
     api_key = os.environ.get("PIXABAY_API_KEY", "").strip()
     if not api_key or not query:
         return None
@@ -94,6 +93,9 @@ def fetch_broll_video(query: str, out_mp4: Path, is_shorts: bool) -> Path | None
 
 
 def fetch_licensed_images(wiki_title: str, out_dir: Path, count: int, target_size: tuple[int, int]) -> tuple[list[Path], list[str]]:
+    import requests
+    from PIL import Image, ImageOps
+
     out_dir.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": USER_AGENT}
 
@@ -173,6 +175,8 @@ def fetch_licensed_images(wiki_title: str, out_dir: Path, count: int, target_siz
 
 
 async def _tts_async(text: str, out_mp3: Path) -> None:
+    import edge_tts
+
     voices = ["en-US-AndrewNeural", "en-US-GuyNeural", "en-US-ChristopherNeural", "en-US-JennyNeural"]
     last_err = None
     for attempt in range(4):
@@ -261,6 +265,8 @@ def generate_documentary_bgm(duration_sec: float, out_wav: Path) -> None:
 
 
 def create_lower_third_overlay(badge_text: str, size: tuple[int, int], out_png: Path, is_shorts: bool) -> None:
+    from PIL import Image, ImageDraw, ImageFont
+
     w, h = size
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
@@ -350,6 +356,8 @@ def _format_ass_time(seconds: float) -> str:
 
 
 def concat_mix_and_subtitle(scene_clips: list[Path], work_dir: Path, out_mp4: Path, is_shorts: bool) -> None:
+    import whisper
+
     concat_txt = work_dir / "concat.txt"
     concat_txt.write_text("\n".join(f"file '{p.resolve()}'" for p in scene_clips), encoding="utf-8")
 
