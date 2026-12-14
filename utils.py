@@ -5,6 +5,7 @@ import os
 import re
 import struct
 import subprocess
+import time
 import wave
 from pathlib import Path
 
@@ -52,15 +53,25 @@ def generate_script_json(prompt: str) -> dict:
         raise ValueError("GEMINI_API_KEY environment variable is missing.")
 
     client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.6,
-        ),
-    )
-    return json.loads(response.text)
+    last_err = None
+    for attempt in range(4):
+        try:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.6,
+                ),
+            )
+            return json.loads(response.text)
+        except Exception as exc:
+            last_err = exc
+            if any(c in str(exc) for c in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")) and attempt < 3:
+                time.sleep(5 * (attempt + 1))
+                continue
+            raise
+    raise last_err
 
 
 def fetch_broll_video(query: str, out_mp4: Path, is_shorts: bool) -> Path | None:
@@ -165,6 +176,8 @@ def fetch_licensed_images(wiki_title: str, out_dir: Path, count: int, target_siz
             except Exception:
                 continue
 
+    if not downloaded and wiki_title != "Structural_engineering":
+        return fetch_licensed_images("Structural_engineering", out_dir, count, target_size)
     if not downloaded:
         raise RuntimeError(f"No suitable Wikimedia images found for '{wiki_title}'.")
 
@@ -216,6 +229,7 @@ def synthesize_scene_audio(text: str, out_mp3: Path) -> float:
 
 
 def generate_documentary_bgm(duration_sec: float, out_wav: Path) -> None:
+    """Synthesizes a warm, royalty-free dark documentary ambient bed (no copyright risk)."""
     sr = 22050
     total_samples = int((duration_sec + 1.0) * sr)
     chords = [
