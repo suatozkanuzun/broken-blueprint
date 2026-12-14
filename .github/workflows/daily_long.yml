@@ -3,6 +3,7 @@ name: Daily Long Video (23:00 TR)
 on:
   workflow_dispatch:
   schedule:
+    # 17:00 UTC = 20:00 TR (builds 3 hours before 23:00 TR publish time for review)
     - cron: '0 17 * * *'
 
 permissions:
@@ -31,6 +32,7 @@ jobs:
       - name: Build Long Video Preview
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
         run: python main_long.py --mode build
 
       - name: Upload Preview Artifact
