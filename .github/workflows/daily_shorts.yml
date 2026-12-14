@@ -1,10 +1,10 @@
-name: Daily Long Video (23:00 TR)
+name: Daily Shorts (03:00 TR)
 
 on:
   workflow_dispatch:
   schedule:
-    # 17:00 UTC = 20:00 TR (builds 3 hours before 23:00 TR publish time for review)
-    - cron: '0 17 * * *'
+    # 21:00 UTC = 00:00 TR (builds 3 hours before 03:00 TR publish time for review)
+    - cron: '0 21 * * *'
 
 permissions:
   contents: write
@@ -29,15 +29,16 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Build Long Video Preview
+      - name: Build Shorts Preview
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python main_long.py --mode build
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+        run: python main_shorts.py --mode build
 
       - name: Upload Preview Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: long-video-preview
+          name: shorts-video-preview
           path: dist/
 
   approve-and-upload:
@@ -54,23 +55,23 @@ jobs:
       - name: Download Preview Artifact
         uses: actions/download-artifact@v4
         with:
-          name: long-video-preview
+          name: shorts-video-preview
           path: dist/
 
       - name: Install Upload Dependencies
         run: pip install google-api-python-client google-auth
 
-      - name: Upload & Schedule to YouTube (23:00 TR)
+      - name: Upload & Schedule to YouTube (03:00 TR)
         env:
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
-        run: python main_long.py --mode upload
+        run: python main_shorts.py --mode upload
 
       - name: Save used topic state
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add used_topics.json
-          git commit -m "Mark long topic as used" || echo "No changes"
+          git commit -m "Mark shorts topic as used" || echo "No changes"
           git push
