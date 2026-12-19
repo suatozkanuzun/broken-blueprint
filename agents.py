@@ -1,6 +1,24 @@
 from utils import generate_script_json
 
 
+def _as_dict(data) -> dict:
+    if isinstance(data, dict):
+        return data
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        return {"scenes": data} if "narration" in data[0] else data[0]
+    return {}
+
+
+def _as_scenes(data, fallback: list[dict] | None = None) -> list[dict]:
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        scenes = data.get("scenes")
+        if isinstance(scenes, list):
+            return scenes
+    return fallback or []
+
+
 def hook_and_title_agent(topic_title: str, is_shorts: bool) -> dict:
     fmt = "35-48s YouTube Shorts" if is_shorts else "8-10 minute engineering documentary"
     prompt = f"""
@@ -13,12 +31,12 @@ Tasks:
 2. Draft 3 opening 0-3 second hooks that create a sharp contrast (e.g., how a tiny flaw caused a catastrophic failure).
 3. Pick the single strongest title and hook.
 
-Return valid JSON with keys:
+Return a single JSON object (NOT a list) with keys:
 - "winning_title": string
 - "winning_hook": string
 - "reason": short 1-sentence reason why this pair wins CTR & retention
 """
-    data = generate_script_json(prompt)
+    data = _as_dict(generate_script_json(prompt))
     return {
         "winning_title": data.get("winning_title") or (f"{topic_title} #Shorts" if is_shorts else topic_title),
         "winning_hook": data.get("winning_hook") or "",
@@ -53,10 +71,11 @@ Rules:
 - Avoid fluff intros ("Hey guys", "Welcome back", "In today's video").
 - Short, punchy spoken sentences built for voiceover.
 
-Return valid JSON with keys:
+Return a single JSON object (NOT a list) with key:
 - "scenes": list of objects {{"narration": string}}
 """
-    return generate_script_json(prompt)
+    raw = generate_script_json(prompt)
+    return {"scenes": _as_scenes(raw)}
 
 
 def critic_agent(topic_title: str, draft_scenes: list[dict], is_shorts: bool) -> dict:
@@ -80,12 +99,13 @@ Audit checklist:
 4. {cta_rule}
 5. Keep scene count at {min_max}.
 
-Return valid JSON with keys:
+Return a single JSON object (NOT a list) with keys:
 - "scenes": list of improved objects {{"narration": string}}
 - "edits_made": short 1-sentence summary of what you tightened
 """
-    data = generate_script_json(prompt)
-    scenes = data.get("scenes") or draft_scenes
+    raw = generate_script_json(prompt)
+    data = _as_dict(raw)
+    scenes = _as_scenes(raw, fallback=draft_scenes)
     return {"scenes": scenes, "edits_made": data.get("edits_made") or ""}
 
 
@@ -116,12 +136,13 @@ Also produce packaging & growth metadata:
 - "thumbnail_text": {thumb_hint}
 - "pinned_comment": 1 sharp, open-ended question about the engineering flaw to spark viewer comments
 
-Return valid JSON with keys:
+Return a single JSON object (NOT a list) with keys:
 "scenes", "description", "tags", "thumbnail_text", "pinned_comment".
 """
-    data = generate_script_json(prompt)
+    raw = generate_script_json(prompt)
+    data = _as_dict(raw)
     return {
-        "scenes": data.get("scenes") or scenes,
+        "scenes": _as_scenes(raw, fallback=scenes),
         "description": data.get("description") or f"{topic_title} #Engineering #EngineeringDisaster",
         "tags": data.get("tags") or ["engineering", "engineering disasters", "megaprojects"],
         "thumbnail_text": data.get("thumbnail_text") or "",
