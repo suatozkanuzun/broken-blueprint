@@ -3,13 +3,13 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from agents import run_agent_pipeline
 from utils import (
     build_scene_clip,
     concat_mix_and_subtitle,
     create_lower_third_overlay,
-    fetch_licensed_images,
     fetch_broll_video,
-    generate_script_json,
+    fetch_licensed_images,
     mark_topic_used,
     pick_topic,
     synthesize_scene_audio,
@@ -32,26 +32,7 @@ def build_long_video() -> None:
     dist_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    prompt = f"""
-You are a senior engineering documentary writer for the US YouTube channel 'Broken Blueprint'.
-Write an original, deeply researched 8-to-10 minute YouTube script (~1,350 words) about:
-"{topic['title']}"
-
-Rules:
-- Base all technical claims strictly on verified historical/investigation facts (NTSB, official engineering reports). Do not invent unverified accusations against living individuals.
-- Open with a 3-second cold-open hook, then cover: (1) Why the megaproject was built, (2) The hidden design/construction flaw, (3) The failure sequence, (4) Engineering lessons & legacy.
-- Split the narration into 12 to 15 distinct scenes.
-- For each scene, provide:
-  - "narration": voiceover text
-  - "badge": 2-to-4 word uppercase blueprint label (e.g. "TACOMA, WA • 1940")
-  - "video_query": 2-to-3 word English stock video search phrase for B-roll (e.g. "suspension bridge wind", "steel construction", "ocean storm")
-- Return valid JSON with keys:
-  "title": string (50-65 chars, intriguing, accurate, no clickbait),
-  "description": string (2 short paragraphs summarizing the engineering failure + official report context),
-  "tags": list of 10-12 relevant English tags,
-  "scenes": list of objects {{"narration": string, "badge": string, "video_query": string}}
-"""
-    script = generate_script_json(prompt)
+    script = run_agent_pipeline(topic["title"], is_shorts=False)
     scenes = script["scenes"]
 
     images, attributions = fetch_licensed_images(
@@ -69,9 +50,12 @@ Rules:
         duration = synthesize_scene_audio(scene["narration"], mp3_path)
         create_lower_third_overlay(scene.get("badge", topic["title"]), (1920, 1080), ov_path, is_shorts=False)
 
-        broll = None
-        if idx % 2 == 0:
-            broll = fetch_broll_video(scene.get("video_query", ""), work_dir / f"broll_{idx:02d}.mp4", is_shorts=False)
+        wants_broll = scene.get("media_type", "broll" if idx % 2 == 0 else "archival") == "broll"
+        broll = (
+            fetch_broll_video(scene.get("video_query", ""), work_dir / f"broll_{idx:02d}.mp4", is_shorts=False)
+            if wants_broll
+            else None
+        )
 
         if broll is not None:
             build_scene_clip(broll, mp3_path, ov_path, duration, (1920, 1080), idx, mp4_path, is_video_broll=True)
@@ -92,9 +76,15 @@ Rules:
         "title": script["title"],
         "description": full_desc,
         "tags": script.get("tags", ["engineering", "engineering disasters"]),
+        "thumbnail_text": script.get("thumbnail_text", ""),
+        "pinned_comment": script.get("pinned_comment", ""),
     }
     (dist_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"Built long video: {final_mp4} | Topic: {topic['title']}")
+    if meta["thumbnail_text"]:
+        print(f"Suggested Thumbnail Text: {meta['thumbnail_text']}")
+    if meta["pinned_comment"]:
+        print(f"Suggested Pinned Comment: {meta['pinned_comment']}")
 
 
 def upload_long_video() -> None:
