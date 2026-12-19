@@ -3,13 +3,13 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from agents import run_agent_pipeline
 from utils import (
     build_scene_clip,
     concat_mix_and_subtitle,
     create_lower_third_overlay,
-    fetch_licensed_images,
     fetch_broll_video,
-    generate_script_json,
+    fetch_licensed_images,
     mark_topic_used,
     pick_topic,
     synthesize_scene_audio,
@@ -32,26 +32,7 @@ def build_shorts_video() -> None:
     dist_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    prompt = f"""
-You are a viral US YouTube Shorts scriptwriter for 'Broken Blueprint'.
-Write a punchy 35-to-48 second YouTube Shorts script (~100-115 words total) about:
-"{topic['title']}"
-
-Rules:
-- First sentence (0-3s) must be a gripping contrast hook showing how a tiny flaw caused a massive failure.
-- Focus on the single most fascinating engineering mechanism behind the failure.
-- Final sentence must tease the full technical story and naturally direct viewers to the full breakdown linked below.
-- Split into 5 to 6 short, fast-paced scenes, each with:
-  - "narration": voiceover text
-  - "badge": 2-to-4 word uppercase blueprint label
-  - "video_query": 2-to-3 word English stock video search phrase for vertical B-roll (e.g. "bridge wind", "dam water", "skyscraper")
-- Return valid JSON with keys:
-  "title": string (max 60 chars + #Shorts),
-  "description": string (2 sentences + clean hashtags #Engineering #EngineeringDisaster #Shorts),
-  "tags": list of 6-8 English tags,
-  "scenes": list of objects {{"narration": string, "badge": string, "video_query": string}}
-"""
-    script = generate_script_json(prompt)
+    script = run_agent_pipeline(topic["title"], is_shorts=True)
     scenes = script["scenes"]
 
     images, attributions = fetch_licensed_images(
@@ -69,9 +50,12 @@ Rules:
         duration = synthesize_scene_audio(scene["narration"], mp3_path)
         create_lower_third_overlay(scene.get("badge", topic["title"]), (1080, 1920), ov_path, is_shorts=True)
 
-        broll = None
-        if idx % 2 == 0:
-            broll = fetch_broll_video(scene.get("video_query", ""), work_dir / f"broll_{idx:02d}.mp4", is_shorts=True)
+        wants_broll = scene.get("media_type", "broll" if idx % 2 == 0 else "archival") == "broll"
+        broll = (
+            fetch_broll_video(scene.get("video_query", ""), work_dir / f"broll_{idx:02d}.mp4", is_shorts=True)
+            if wants_broll
+            else None
+        )
 
         if broll is not None:
             build_scene_clip(broll, mp3_path, ov_path, duration, (1080, 1920), idx, mp4_path, is_video_broll=True)
@@ -92,9 +76,12 @@ Rules:
         "title": script["title"],
         "description": full_desc,
         "tags": script.get("tags", ["engineering", "shorts"]),
+        "pinned_comment": script.get("pinned_comment", ""),
     }
     (dist_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"Built Shorts video: {final_mp4} | Topic: {topic['title']}")
+    if meta["pinned_comment"]:
+        print(f"Suggested Pinned Comment: {meta['pinned_comment']}")
 
 
 def upload_shorts_video() -> None:
