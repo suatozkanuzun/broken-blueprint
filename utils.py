@@ -9,12 +9,17 @@ import time
 import wave
 from pathlib import Path
 
+import edge_tts
+import requests
+import whisper
+from google import genai
+from google.genai import types
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 USER_AGENT = "BrokenBlueprintBot/1.0 (https://github.com/suatozkanuzun; educational-engineering)"
-GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
 def pick_topic(topics_path: str = "topics.json", state_path: str = "used_topics.json", mode: str = "long") -> dict:
@@ -44,39 +49,91 @@ def mark_topic_used(topic_id: int, state_path: str = "used_topics.json", mode: s
         json.dump(used, f, indent=2)
 
 
-def generate_script_json(prompt: str) -> dict:
-    from google import genai
-    from google.genai import types
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_FALLBACK_MODELS = [
+    GEMINI_MODEL,
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+]
+_DISCOVERED_MODELS_CACHE: list[str] | None = None
 
+
+def _discover_live_flash_models(client) -> list[str]:
+    global _DISCOVERED_MODELS_CACHE
+    if _DISCOVERED_MODELS_CACHE is not None:
+        return _DISCOVERED_MODELS_CACHE
+    skip_words = ("image", "tts", "audio", "live", "embedding", "imagen", "veo", "robotics", "thinking")
+    found: list[str] = []
+    try:
+        for m in client.models.list():
+            name = (getattr(m, "name", "") or "").replace("models/", "").strip()
+            low = name.lower()
+            if not low.startswith("gemini-") or "flash" not in low:
+                continue
+            if any(b in low for b in skip_words):
+                continue
+            methods = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+            if methods and not any("generate" in str(a).lower() for a in methods):
+                continue
+            found.append(name)
+        found = sorted(
+            dict.fromkeys(found),
+            key=lambda s: ("preview" not in s.lower(), "lite" in s.lower(), s),
+            reverse=True,
+        )
+        _DISCOVERED_MODELS_CACHE = found[:6]
+        if _DISCOVERED_MODELS_CACHE:
+            print(f"[Gemini] Discovered live models: {', '.join(_DISCOVERED_MODELS_CACHE)}")
+    except Exception as exc:
+        print(f"[Gemini] Could not list models, using defaults: {exc}")
+        _DISCOVERED_MODELS_CACHE = []
+    return _DISCOVERED_MODELS_CACHE
+
+
+def generate_script_json(prompt: str) -> dict:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise ValueError("GEMINI_API_KEY environment variable is missing.")
-
     client = genai.Client(api_key=api_key)
     last_err = None
+    candidates = list(GEMINI_FALLBACK_MODELS)
     for attempt in range(4):
-        try:
-            response = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.6,
-                ),
-            )
-            return json.loads(response.text)
-        except Exception as exc:
-            last_err = exc
-            if any(c in str(exc) for c in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")) and attempt < 3:
-                time.sleep(5 * (attempt + 1))
-                continue
-            raise
+        for model_name in list(candidates):
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.6,
+                    ),
+                )
+                return json.loads(resp.text)
+            except Exception as exc:
+                last_err = exc
+                msg = str(exc)
+                if any(k in msg for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded", "500")):
+                    print(f"[Gemini] {model_name} busy (attempt {attempt + 1}/4), trying fallback...")
+                    continue
+                if "404" in msg or "NOT_FOUND" in msg:
+                    print(f"[Gemini] {model_name} deprecated, removing...")
+                    if model_name in candidates:
+                        candidates.remove(model_name)
+                    for live_m in _discover_live_flash_models(client):
+                        if live_m not in candidates:
+                            candidates.append(live_m)
+                    continue
+                raise
+        for live_m in _discover_live_flash_models(client):
+            if live_m not in candidates:
+                candidates.append(live_m)
+        wait_s = 5 * (attempt + 1)
+        print(f"[Gemini] All models busy, retrying in {wait_s}s...")
+        time.sleep(wait_s)
     raise last_err
 
 
 def fetch_broll_video(query: str, out_mp4: Path, is_shorts: bool) -> Path | None:
-    import requests
-
     api_key = os.environ.get("PIXABAY_API_KEY", "").strip()
     if not api_key or not query:
         return None
@@ -102,11 +159,7 @@ def fetch_broll_video(query: str, out_mp4: Path, is_shorts: bool) -> Path | None
         return None
     return None
 
-
 def fetch_licensed_images(wiki_title: str, out_dir: Path, count: int, target_size: tuple[int, int]) -> tuple[list[Path], list[str]]:
-    import requests
-    from PIL import Image, ImageOps
-
     out_dir.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": USER_AGENT}
 
@@ -176,8 +229,6 @@ def fetch_licensed_images(wiki_title: str, out_dir: Path, count: int, target_siz
             except Exception:
                 continue
 
-    if not downloaded and wiki_title != "Structural_engineering":
-        return fetch_licensed_images("Structural_engineering", out_dir, count, target_size)
     if not downloaded:
         raise RuntimeError(f"No suitable Wikimedia images found for '{wiki_title}'.")
 
@@ -188,8 +239,6 @@ def fetch_licensed_images(wiki_title: str, out_dir: Path, count: int, target_siz
 
 
 async def _tts_async(text: str, out_mp3: Path) -> None:
-    import edge_tts
-
     voices = ["en-US-AndrewNeural", "en-US-GuyNeural", "en-US-ChristopherNeural", "en-US-JennyNeural"]
     last_err = None
     for attempt in range(4):
@@ -279,8 +328,6 @@ def generate_documentary_bgm(duration_sec: float, out_wav: Path) -> None:
 
 
 def create_lower_third_overlay(badge_text: str, size: tuple[int, int], out_png: Path, is_shorts: bool) -> None:
-    from PIL import Image, ImageDraw, ImageFont
-
     w, h = size
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
@@ -370,8 +417,6 @@ def _format_ass_time(seconds: float) -> str:
 
 
 def concat_mix_and_subtitle(scene_clips: list[Path], work_dir: Path, out_mp4: Path, is_shorts: bool) -> None:
-    import whisper
-
     concat_txt = work_dir / "concat.txt"
     concat_txt.write_text("\n".join(f"file '{p.resolve()}'" for p in scene_clips), encoding="utf-8")
 
