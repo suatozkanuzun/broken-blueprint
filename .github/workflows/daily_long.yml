@@ -59,7 +59,7 @@ jobs:
           path: dist/
 
       - name: Install Upload Dependencies
-        run: pip install google-api-python-client google-auth
+        run: pip install -r requirements.txt
 
       - name: Upload & Schedule to YouTube (23:00 TR)
         env:
